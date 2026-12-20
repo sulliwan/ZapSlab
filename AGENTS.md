@@ -50,7 +50,7 @@ Makefile             containerized entry points for every cargo/rust command
 wrangler.toml        Cloudflare Pages project config (gitignored; fill in locally)
 .wrangler/           wrangler login state (gitignored)
 dist/                generated web output (gitignored)
-.cache/              cargo/home caches and patched wgpu (gitignored)
+.cache/              cargo/home caches (gitignored)
 ```
 
 The pure document model lives in `crates/document` (package `zapslab-document`).
@@ -92,7 +92,6 @@ make deploy-image # build the wrangler deployment image
 make shell       # interactive shell in the builder image
 make icons       # render PWA icons from the source artwork (host python3 + pillow)
 make bump_version major|minor|revision  # bump [package].version in Cargo.toml (host python3)
-make vendor-wgpu # materialize the patched wgpu source
 make clean       # remove target/, dist/, .cache/
 ```
 
@@ -120,13 +119,15 @@ Rules:
   runtime) against the builder image. This includes standalone helper crates
   used to run the `src/transforms` tests; do not `cargo test` them on the host.
 - **Do not run plain `cargo build`/`cargo check` on the host for the root
-  package.** The gpui crates are git dependencies pinned to a zed revision, and
-  `Cargo.toml` `[patch]`es wgpu to `.cache/wgpu-patched`, which only exists after
-  `make vendor-wgpu` (which `make check`/`make wasm`/`make web` depend on).
+  package.** The gpui crates are git dependencies pinned to one revision of the
+  standalone `zed-industries/gpui` repo (whose `rust-toolchain.toml` tracks
+  Rust 1.100, which the builder image uses), and resolving them needs network
+  and git. The builder image has the matching toolchain, wasm target, and
+  caches.
 - The one exception is `crates/document`: its only dependencies are pure-Rust
-  Unicode crates (`unicode-segmentation`, `unicode-properties`) with no
-  gpui/wasm, so it can be tested without the wgpu patch. Still run it in a
-  container (`make test`, or the builder image) rather than on the host.
+  crates (`unicode-segmentation`, `unicode-properties`, and `fancy-regex` for
+  the find engine) with no gpui/wasm. Still run it in a container (`make test`,
+  or the builder image) rather than on the host.
 - `make test` covers `crates/document` (the document model and the find engine).
   The root crate's `#[cfg(test)]` code (notably `src/transforms/`) is not run by
   any Makefile target. Type-check it inside the builder image with
@@ -143,12 +144,12 @@ Rules:
   a preview deployment in Cloudflare Pages.
 - The `wasm-bindgen` crate pin (`=0.2.127`) and the builder image's
   `wasm-bindgen-cli` must match exactly. The three gpui crates are pinned to one
-  zed revision; bump them together.
+  revision of the standalone `zed-industries/gpui` repo; bump them together, and
+  keep the builder image's Rust version in step with that repo's
+  `rust-toolchain.toml`.
 - The root package has **no `[workspace]` table**; `crates/document` declares its
   own empty `[workspace]`, so it builds and tests independently and is consumed
-  by the root package as a path dependency. Do **not** add a root `[workspace]`:
-  Cargo would then claim the vendored wgpu crates under `.cache/` as members and
-  break their `workspace.package` inheritance.
+  by the root package as a path dependency.
 
 ## Architecture and separation of concerns
 
@@ -317,7 +318,7 @@ with a different binary is still detected.
 - **Comment the *why*, not the *what*.** Document invariants and non-obvious
   tradeoffs, as in the existing comments about caret-task lifetime, CRLF
   normalization on paste, scrollbar geometry, wrap-boundary resolution, and the
-  wgpu zero-buffer patch.
+  detached window task in `main.rs`.
 - **Never swallow errors that affect the user.** A failed autosave must reach the
   user. `let _ = op()` is only acceptable where failure is genuinely irrelevant
   (and should be commented).

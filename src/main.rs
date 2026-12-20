@@ -32,10 +32,16 @@ fn main() {
             .add_fonts(bundled_fonts())
             .expect("failed to register bundled fonts");
 
-        cx.open_window(WindowOptions::default(), |_window, cx| {
+        // open_window returns a Task, and dropping a pending task cancels the
+        // request, so keep it alive by awaiting it in a spawned task. A failure
+        // here is an unrecoverable startup failure (same as the old expect).
+        let window = cx.open_window(WindowOptions::default(), |_window, cx| {
             cx.new(|cx| app::Scratchpad::new(cx))
+        });
+        cx.spawn(async move |_cx: &mut gpui::AsyncApp| {
+            window.await.expect("failed to open window");
         })
-        .expect("failed to open window");
+        .detach();
     });
 }
 
@@ -52,10 +58,10 @@ fn application() -> gpui::Application {
     #[cfg(target_family = "wasm")]
     {
         let platform: std::rc::Rc<dyn gpui::Platform> =
-            std::rc::Rc::new(gpui_web::WebPlatform::new_with_backend_and_font_fallback(
+            std::rc::Rc::new(gpui_platform_web::WebPlatform::new_with_backend_and_font_fallback(
                 true,
-                gpui_web::WebBackendPreference::Auto,
-                gpui_web::CanvasFontFallback::EmojiAndCjk,
+                gpui_platform_web::WebBackendPreference::Auto,
+                gpui_platform_web::CanvasFontFallback::EmojiAndCjk,
             ));
         gpui::Application::with_platform(platform)
     }
