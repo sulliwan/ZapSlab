@@ -33,3 +33,6 @@ rustc-ice-*.txt
 
 # Standalone pure-model crate: its lockfile is generated when running its tests
 /crates/document/Cargo.lock
+
+# Agent plans
+plans
