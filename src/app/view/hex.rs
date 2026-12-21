@@ -307,16 +307,25 @@ impl Scratchpad {
 
     /// Text byte offset at the top of the hex viewport: the first byte of the
     /// first visible row, snapped to its grapheme start.
-    pub(crate) fn hex_top_offset(&self) -> Option<usize> {
+    pub(crate) fn hex_top_offset(&self, window: &Window) -> Option<usize> {
         let index = self.hex_index.as_ref()?;
         if index.encoded_len() == 0 {
             return Some(0);
         }
         let line_height = f32::from(self.hex_line_height.get());
-        let scroll_top = (-f32::from(self.hex_scroll.offset().y)).max(0.0);
-        let row = ((scroll_top / line_height).floor() as usize).min(index.row_count() - 1);
+        let (_, viewport_height, _) = self.hex_scroll_geometry(window)?;
+        // Clamp like the editor (see `visible_window`): the handle can hold an
+        // unclamped offset until gpui's prepaint runs.
+        let (row, _) = viewport::visible_row_window(
+            -f32::from(self.hex_scroll.offset().y),
+            line_height,
+            index.row_count() as u32,
+            viewport_height,
+            0,
+            PAD,
+        );
         index
-            .text_range_at(self.document.text(), row * index.bytes_per_row())
+            .text_range_at(self.document.text(), row as usize * index.bytes_per_row())
             .map(|range| range.start)
     }
 
@@ -378,14 +387,15 @@ impl Scratchpad {
 
         if (editor_y - self.last_editor_scroll_y).abs() > SCROLL_SYNC_EPSILON {
             self.last_editor_scroll_y = editor_y;
-            let viewport_height = f32::from(window.viewport_size().height);
-            if let Some(top) = self.editor_top_offset(viewport_height, cx) {
+            // The editor viewport excludes the status bar; using the raw window
+            // height would be off by a row at the bottom.
+            if let Some(top) = self.editor_top_offset(self.editor_height(window), cx) {
                 self.set_hex_scroll_for_text_offset(top, window);
             }
             self.last_hex_scroll_y = f32::from(self.hex_scroll.offset().y);
         } else if (hex_y - self.last_hex_scroll_y).abs() > SCROLL_SYNC_EPSILON {
             self.last_hex_scroll_y = hex_y;
-            if let Some(top) = self.hex_top_offset() {
+            if let Some(top) = self.hex_top_offset(window) {
                 self.set_editor_scroll_for_text_offset(top, cx, window);
             }
             self.last_editor_scroll_y = f32::from(self.scroll_handle.offset().y);

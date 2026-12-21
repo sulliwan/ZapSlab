@@ -21,6 +21,7 @@ pub mod escape;
 pub mod find;
 pub mod grapheme;
 pub mod hexdump;
+pub mod viewport;
 
 mod line_index;
 

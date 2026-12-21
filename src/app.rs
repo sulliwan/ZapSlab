@@ -33,10 +33,10 @@ use std::{
 use gpui::{
     AnyElement, App, AppContext, Bounds, ClickEvent, ClipboardItem, Context, ElementInputHandler,
     EntityInputHandler, FocusHandle, FontId, HighlightStyle, InteractiveElement, IntoElement,
-    KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, Pixels,
-    Point, Render, ScrollDelta, ScrollEvent, ScrollHandle, StatefulInteractiveElement, Styled,
-    StyledText, Subscription, Task, TextRun, UTF16Selection, Window, canvas, div, fill, font,
-    point, px, rgb, rgba, size, svg,
+    KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, OperatingSystem,
+    ParentElement, Pixels, Point, Render, ScrollDelta, ScrollEvent, ScrollHandle,
+    StatefulInteractiveElement, Styled, StyledText, Subscription, Task, TextRun, UTF16Selection,
+    Window, canvas, div, fill, font, point, px, rgb, rgba, size, svg,
 };
 use unicode_segmentation::UnicodeSegmentation;
 use zapslab_document::{
@@ -45,7 +45,7 @@ use zapslab_document::{
     encoding::{self, Encoding},
     find,
     hexdump::HexIndex,
-    utf16_offset,
+    utf16_offset, viewport,
 };
 
 use crate::{commands, storage, transforms, version};
@@ -1102,14 +1102,22 @@ impl Scratchpad {
 
     /// Inclusive range of visual rows currently in (and just around) the
     /// viewport, derived from the scroll offset and the uniform row height.
+    ///
+    /// The offset is clamped to the scrollable range before flooring: gpui
+    /// notifies the view with the raw wheel delta applied, and only clamps the
+    /// stored offset later in prepaint (without re-notifying), so this can
+    /// briefly see an offset past the end. See `zapslab_document::viewport`.
     fn visible_window(&self, layout: &WrapLayout, viewport_height: f32) -> (u32, u32) {
         let line_height = f32::from(self.metrics.line_height);
         let total = layout.total_rows(&self.document);
-        let scroll_top = (-f32::from(self.scroll_handle.offset().y)).max(0.0);
-        let first = ((scroll_top / line_height).floor() as u32).min(total.saturating_sub(1));
-        let count = (viewport_height / line_height).ceil() as u32 + 2 * OVERSCAN_ROWS;
-        let last = first.saturating_add(count).min(total.saturating_sub(1));
-        (first, last)
+        viewport::visible_row_window(
+            -f32::from(self.scroll_handle.offset().y),
+            line_height,
+            total,
+            viewport_height,
+            2 * OVERSCAN_ROWS,
+            PAD,
+        )
     }
 
     /// Resolve the visible rows to `(global row, source line, start, end)`.
@@ -1561,6 +1569,44 @@ impl Scratchpad {
         cx.notify();
     }
 
+    /// Moves the caret to a document edge (start or end), extending the
+    /// selection when `extend` is set, and scrolls it into view only when the
+    /// target row is off-screen (see `reveal_offset`), so a jump to the far end
+    /// of a long document does not park the caret out of sight.
+    fn move_to_document_edge(
+        &mut self,
+        offset: usize,
+        extend: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.document.set_cursor(offset, extend);
+        self.caret_visible = true;
+        self.reveal_offset(self.document.cursor(), window, cx);
+        window.notify_text_selection_changed(&self.focus_handle);
+        cx.notify();
+    }
+
+    /// Scrolls the viewport one page in `direction` (-1 up, 1 down), keeping
+    /// the caret where it is. The target is clamped to the scrollable range.
+    fn scroll_page(&mut self, direction: f32, window: &mut Window, cx: &mut Context<Self>) {
+        let line_height = f32::from(self.metrics.line_height);
+        let total_rows = {
+            let layout = self.wrap_layout(cx);
+            layout.total_rows(&self.document)
+        };
+        // Derive the extent here rather than reading the cached
+        // `content_height`, which is only refreshed later in the frame.
+        let content_height = total_rows as f32 * line_height + 2.0 * PAD;
+        let viewport_height = self.editor_height(window);
+        let overflow = (content_height - viewport_height).max(0.0);
+        let current = (-f32::from(self.scroll_handle.offset().y)).clamp(0.0, overflow);
+        let next = (current + direction * viewport_height).clamp(0.0, overflow);
+        let offset = self.scroll_handle.offset();
+        self.scroll_handle.set_offset(point(offset.x, px(-next)));
+        cx.notify();
+    }
+
     fn select_all(&mut self, cx: &mut Context<Self>) {
         self.document.select_all();
         cx.notify();
@@ -1733,6 +1779,11 @@ impl Scratchpad {
         }
 
         if modifiers.platform || modifiers.control {
+            // Mac keyboards have no Home/End key, so the macOS convention
+            // (TextEdit/VS Code) maps Cmd+Up/Down to document start/end; a
+            // browser on macOS follows Mac conventions even though the host is
+            // not native.
+            let mac = cx.platform_info().os == OperatingSystem::Mac;
             match keystroke.key.as_str() {
                 "a" => self.select_all(cx),
                 "c" => self.copy(cx),
@@ -1752,6 +1803,19 @@ impl Scratchpad {
                 "f" => self.open_find(window, cx),
                 "z" if modifiers.shift => self.redo(window, cx),
                 "z" => self.undo(window, cx),
+                // Cmd/Ctrl+Home/End jump to the document start/end; shift
+                // extends the selection. Fn+Left/Right on a Mac arrive as plain
+                // home/end and stay line-relative (handled below).
+                "home" => self.move_to_document_edge(0, modifiers.shift, window, cx),
+                "end" => self.move_to_document_edge(self.document.len(), modifiers.shift, window, cx),
+                "up" | "down" if mac && modifiers.platform => {
+                    let offset = if keystroke.key.as_str() == "up" {
+                        0
+                    } else {
+                        self.document.len()
+                    };
+                    self.move_to_document_edge(offset, modifiers.shift, window, cx);
+                }
                 _ => return false,
             }
             return true;
@@ -1772,6 +1836,9 @@ impl Scratchpad {
             "down" => self.move_line(1, modifiers.shift, cx),
             "home" => self.move_home(modifiers.shift, cx),
             "end" => self.move_end(modifiers.shift, cx),
+            // PageUp/PageDown scroll one viewport page without moving the caret.
+            "pageup" => self.scroll_page(-1.0, window, cx),
+            "pagedown" => self.scroll_page(1.0, window, cx),
             _ => {
                 // On web, printable keys fall through to the platform, which
                 // routes them through `replace_text_in_range` (the same path
@@ -2223,7 +2290,9 @@ impl Render for Scratchpad {
         // that, scrolling either pane moves the other. Runs before layout so the
         // offsets painted this frame are the ones chosen here.
         if std::mem::take(&mut self.pending_hex_snap) {
-            if let Some(top) = self.editor_top_offset(viewport_height, cx) {
+            // Use the editor's own height (viewport minus the status bar), not
+            // the raw window height, so the clamp matches `visible_window`.
+            if let Some(top) = self.editor_top_offset(self.editor_height(window), cx) {
                 self.set_hex_scroll_for_text_offset(top, window);
             }
             self.last_editor_scroll_y = f32::from(self.scroll_handle.offset().y);
