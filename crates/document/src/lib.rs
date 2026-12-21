@@ -413,6 +413,35 @@ impl Document {
         self.set_cursor(end, extend)
     }
 
+    /// Moves to the start of the previous word: steps backward over any
+    /// separators behind the cursor, then over the word run, so repeated
+    /// presses peel word by word. With a selection and `extend` clear,
+    /// collapses to the selection's start, mirroring [`Self::move_left`].
+    /// Returns whether it moved.
+    pub fn move_word_left(&mut self, extend: bool) -> bool {
+        let (start, end) = self.selection_range();
+        let target = if !extend && start != end {
+            start
+        } else {
+            word_start_at(&self.text, self.cursor)
+        };
+        self.set_cursor(target, extend)
+    }
+
+    /// Moves to the end of the next word: steps forward over any separators
+    /// ahead of the cursor, then over the word run, so repeated presses peel
+    /// word by word. With a selection and `extend` clear, collapses to the
+    /// selection's end, mirroring [`Self::move_right`]. Returns whether it moved.
+    pub fn move_word_right(&mut self, extend: bool) -> bool {
+        let (start, end) = self.selection_range();
+        let target = if !extend && start != end {
+            end
+        } else {
+            word_end_at(&self.text, self.cursor)
+        };
+        self.set_cursor(target, extend)
+    }
+
     /// Byte range of the "word" around `offset` for double-click selection.
     ///
     /// Graphemes are grouped into runs of word characters (alphanumeric or `_`),
@@ -591,6 +620,47 @@ impl Document {
         self.replace_range(self.cursor, next, "")
     }
 
+    /// Deletes the selection, or the word behind the caret plus any separators
+    /// immediately behind it, as a single undo step.
+    pub fn delete_word_backwards(&mut self) -> bool {
+        let (start, end) = self.selection_range();
+        if start != end {
+            return self.replace_range(start, end, "");
+        }
+        if self.cursor == 0 {
+            return false;
+        }
+        let target = word_start_at(&self.text, self.cursor);
+        self.replace_range(target, self.cursor, "")
+    }
+
+    /// Deletes the selection, or the word ahead of the caret plus any
+    /// separators immediately ahead of it, as a single undo step.
+    pub fn delete_word_forwards(&mut self) -> bool {
+        let (start, end) = self.selection_range();
+        if start != end {
+            return self.replace_range(start, end, "");
+        }
+        if self.cursor >= self.text.len() {
+            return false;
+        }
+        let target = word_end_at(&self.text, self.cursor);
+        self.replace_range(self.cursor, target, "")
+    }
+
+    /// Deletes from the start of the cursor's line up to the caret — the macOS
+    /// Cmd+Delete convention — or the selection when there is one. The target
+    /// is the logical line start, not the visual wrap row.
+    pub fn delete_to_line_start(&mut self) -> bool {
+        let (start, end) = self.selection_range();
+        if start != end {
+            return self.replace_range(start, end, "");
+        }
+        let line = self.line_of_offset(self.cursor);
+        let line_start = self.lines.line_start(line);
+        self.replace_range(line_start, self.cursor, "")
+    }
+
     // ---- History --------------------------------------------------------
 
     /// Record a new undo step and evict old ones to stay within the count and
@@ -698,6 +768,47 @@ fn normalize_newlines(text: &str) -> Cow<'_, str> {
     } else {
         Cow::Borrowed(text)
     }
+}
+
+// ---- Word boundary helpers (word-wise movement and deletion) ------------
+
+/// Whether the grapheme at `offset` (a char boundary) is a word character:
+/// alphanumeric or `_`, matching [`Document::word_range_at`]'s classification.
+/// Whitespace and punctuation are separators for word-walking purposes.
+fn is_word_grapheme(text: &str, offset: usize) -> bool {
+    text[offset..]
+        .chars()
+        .next()
+        .is_some_and(|c| c.is_alphanumeric() || c == '_')
+}
+
+/// End of the word reached by stepping forward from `offset`: skips any
+/// separator graphemes ahead, then the word run that follows, and returns the
+/// run's end (`text.len()` when no word remains). Cost is proportional to the
+/// crossed run, not the document.
+fn word_end_at(text: &str, offset: usize) -> usize {
+    let mut pos = offset;
+    while pos < text.len() && !is_word_grapheme(text, pos) {
+        pos = next_grapheme_boundary(text, pos);
+    }
+    while pos < text.len() && is_word_grapheme(text, pos) {
+        pos = next_grapheme_boundary(text, pos);
+    }
+    pos
+}
+
+/// Start of the word reached by stepping backward from `offset`: skips any
+/// separator graphemes behind, then the word run that precedes, and returns
+/// the run's start (0 when no word remains). Mirrors [`word_end_at`].
+fn word_start_at(text: &str, offset: usize) -> usize {
+    let mut pos = offset;
+    while pos > 0 && !is_word_grapheme(text, previous_grapheme_boundary(text, pos)) {
+        pos = previous_grapheme_boundary(text, pos);
+    }
+    while pos > 0 && is_word_grapheme(text, previous_grapheme_boundary(text, pos)) {
+        pos = previous_grapheme_boundary(text, pos);
+    }
+    pos
 }
 
 /// Detects the line-ending style of raw text before it is normalized.
@@ -1166,6 +1277,307 @@ mod tests {
         assert_eq!(document.cursor(), 0);
         assert!(document.move_right(false));
         assert_eq!(document.cursor(), "e\u{301}".len());
+    }
+
+    // ---- Word-wise movement and deletion ---------------------------------
+
+    #[test]
+    fn move_word_right_peels_words_and_separators() {
+        let mut document = doc("foo bar baz");
+        document.set_cursor(0, false);
+        assert!(document.move_word_right(false));
+        assert_eq!(document.cursor(), 3); // end of "foo"
+        assert!(document.move_word_right(false));
+        assert_eq!(document.cursor(), 7); // end of "bar"
+        assert!(document.move_word_right(false));
+        assert_eq!(document.cursor(), 11); // end of "baz"
+        assert!(!document.move_word_right(false));
+        assert_eq!(document.cursor(), 11);
+    }
+
+    #[test]
+    fn move_word_right_from_mid_word_lands_at_word_end() {
+        let mut document = doc("hello world");
+        document.set_cursor(2, false);
+        assert!(document.move_word_right(false));
+        assert_eq!(document.cursor(), 5);
+    }
+
+    #[test]
+    fn move_word_left_peels_words_and_separators() {
+        let mut document = doc("foo bar baz");
+        document.set_cursor(11, false);
+        assert!(document.move_word_left(false));
+        assert_eq!(document.cursor(), 8); // start of "baz"
+        assert!(document.move_word_left(false));
+        assert_eq!(document.cursor(), 4); // start of "bar"
+        assert!(document.move_word_left(false));
+        assert_eq!(document.cursor(), 0); // start of "foo"
+        assert!(!document.move_word_left(false));
+    }
+
+    #[test]
+    fn move_word_left_from_mid_word_lands_at_word_start() {
+        let mut document = doc("hello world");
+        document.set_cursor(8, false);
+        assert!(document.move_word_left(false));
+        assert_eq!(document.cursor(), 6);
+    }
+
+    #[test]
+    fn word_movement_collapses_selection_without_extending() {
+        let mut document = doc("foo bar baz");
+        document.select_range(4, 7);
+        assert!(document.move_word_left(false));
+        assert_eq!(document.selection_range(), (4, 4));
+        document.select_range(4, 7);
+        // The cursor already sits at the selection's end edge, so collapsing
+        // there is a no-op, mirroring `move_right`.
+        assert!(!document.move_word_right(false));
+        assert_eq!(document.selection_range(), (7, 7));
+    }
+
+    #[test]
+    fn word_movement_with_extend_selects_words() {
+        let mut document = doc("foo bar baz");
+        document.set_cursor(0, false);
+        assert!(document.move_word_right(true));
+        assert_eq!(document.selection_range(), (0, 3));
+        assert!(document.move_word_right(true));
+        assert_eq!(document.selection_range(), (0, 7));
+        assert!(document.move_word_left(true));
+        assert_eq!(document.selection_range(), (0, 4));
+    }
+
+    #[test]
+    fn word_movement_skips_punctuation_runs() {
+        let mut document = doc("a, b");
+        document.set_cursor(0, false);
+        assert!(document.move_word_right(false));
+        assert_eq!(document.cursor(), 1); // "a"
+        assert!(document.move_word_right(false));
+        assert_eq!(document.cursor(), 4); // skips ", ", lands at the end of "b"
+    }
+
+    #[test]
+    fn word_movement_handles_astral_and_combining_characters() {
+        let mut document = doc("a\u{1F600}b c");
+        document.set_cursor(0, false);
+        // An emoji is not alphanumeric, so it is a separator: the first press
+        // ends "a", the second skips the emoji and ends "b".
+        assert!(document.move_word_right(false));
+        assert_eq!(document.cursor(), 1);
+        assert!(document.move_word_right(false));
+        assert_eq!(document.cursor(), 6);
+
+        // Astral letters (surrogate pairs) are word characters and step whole.
+        let mut document = doc("\u{1D400}\u{1F600}");
+        document.set_cursor(0, false);
+        assert!(document.move_word_right(false));
+        assert_eq!(document.cursor(), 4);
+
+        let mut document = doc("e\u{301}x y");
+        document.set_cursor(0, false);
+        assert!(document.move_word_right(false));
+        assert_eq!(document.cursor(), 4); // "e\u{301}x" is one word run
+    }
+
+    #[test]
+    fn word_movement_across_only_separators_reaches_edges() {
+        let mut document = doc("   ");
+        document.set_cursor(1, false);
+        assert!(document.move_word_right(false));
+        assert_eq!(document.cursor(), 3);
+        document.set_cursor(2, false);
+        assert!(document.move_word_left(false));
+        assert_eq!(document.cursor(), 0);
+    }
+
+    #[test]
+    fn word_movement_on_empty_document_is_noop() {
+        let mut document = doc("");
+        assert!(!document.move_word_left(false));
+        assert!(!document.move_word_right(false));
+    }
+
+    #[test]
+    fn delete_word_backwards_peels_words_and_separators() {
+        let mut document = doc("foo bar baz");
+        document.set_cursor(11, false);
+        assert!(document.delete_word_backwards());
+        assert_eq!(document.text(), "foo bar ");
+        assert_eq!(document.cursor(), 8);
+        assert!(document.delete_word_backwards());
+        // "bar" plus the space between it and the caret, mirroring exactly
+        // what one `move_word_left` press crosses.
+        assert_eq!(document.text(), "foo ");
+        assert_eq!(document.cursor(), 4);
+        assert!(document.delete_word_backwards());
+        assert_eq!(document.text(), "");
+        assert_eq!(document.cursor(), 0);
+        assert!(!document.delete_word_backwards());
+    }
+
+    #[test]
+    fn delete_word_backwards_from_mid_word_keeps_the_tail() {
+        let mut document = doc("hello world");
+        document.set_cursor(8, false); // before 'r' in "world"
+        assert!(document.delete_word_backwards());
+        assert_eq!(document.text(), "hello rld");
+        assert_eq!(document.cursor(), 6);
+    }
+
+    #[test]
+    fn delete_word_backwards_with_selection_deletes_the_selection() {
+        let mut document = doc("foo bar baz");
+        document.select_range(4, 7);
+        assert!(document.delete_word_backwards());
+        assert_eq!(document.text(), "foo  baz");
+        assert_eq!(document.cursor(), 4);
+    }
+
+    #[test]
+    fn delete_word_forwards_peels_words_and_separators() {
+        let mut document = doc("foo bar baz");
+        document.set_cursor(0, false);
+        assert!(document.delete_word_forwards());
+        assert_eq!(document.text(), " bar baz");
+        assert_eq!(document.cursor(), 0);
+        assert!(document.delete_word_forwards());
+        assert_eq!(document.text(), " baz");
+        assert!(document.delete_word_forwards());
+        assert_eq!(document.text(), "");
+        assert!(!document.delete_word_forwards());
+    }
+
+    #[test]
+    fn delete_word_forwards_from_mid_word_keeps_the_head() {
+        let mut document = doc("hello world");
+        document.set_cursor(2, false); // inside "hello", before 'l'
+        assert!(document.delete_word_forwards());
+        assert_eq!(document.text(), "he world");
+        assert_eq!(document.cursor(), 2);
+    }
+
+    #[test]
+    fn delete_word_forwards_with_selection_deletes_the_selection() {
+        let mut document = doc("foo bar baz");
+        document.select_range(4, 7);
+        assert!(document.delete_word_forwards());
+        assert_eq!(document.text(), "foo  baz");
+        assert_eq!(document.cursor(), 4);
+    }
+
+    #[test]
+    fn word_deletions_are_single_undo_steps() {
+        let mut document = doc("foo bar baz");
+        document.set_cursor(11, false);
+        assert!(document.delete_word_backwards());
+        assert!(document.undo());
+        assert_eq!(document.text(), "foo bar baz");
+        assert_eq!(document.cursor(), 11);
+        assert!(document.redo());
+        assert_eq!(document.text(), "foo bar ");
+        assert_eq!(document.cursor(), 8);
+    }
+
+    #[test]
+    fn delete_to_line_start_removes_to_the_line_beginning() {
+        let mut document = doc("hello\nworld");
+        document.set_cursor(8, false); // before 'r' in "world"
+        assert!(document.delete_to_line_start());
+        assert_eq!(document.text(), "hello\nrld");
+        assert_eq!(document.cursor(), 6);
+    }
+
+    #[test]
+    fn delete_to_line_start_at_line_start_is_noop() {
+        let mut document = doc("hello\nworld");
+        document.set_cursor(6, false);
+        assert!(!document.delete_to_line_start());
+        assert_eq!(document.text(), "hello\nworld");
+    }
+
+    #[test]
+    fn delete_to_line_start_with_selection_deletes_the_selection() {
+        let mut document = doc("hello\nworld");
+        document.select_range(0, 5);
+        assert!(document.delete_to_line_start());
+        assert_eq!(document.text(), "\nworld");
+        assert_eq!(document.cursor(), 0);
+    }
+
+    #[test]
+    fn word_boundaries_match_full_cluster_scan() {
+        fn clusters(text: &str) -> Vec<(usize, usize)> {
+            crate::grapheme::grapheme_ranges(text).collect()
+        }
+
+        fn is_word(text: &str, (start, end): (usize, usize)) -> bool {
+            text[start..end]
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_alphanumeric() || c == '_')
+        }
+
+        // Reference implementations over precomputed cluster boundaries: the
+        // same "skip separators, then the word run" walk, but indexed into the
+        // cluster list instead of stepping grapheme by grapheme. Only called
+        // with grapheme-boundary offsets, so `offset` is always a cluster
+        // start or the document end.
+        fn reference_end(text: &str, offset: usize) -> usize {
+            let cl = clusters(text);
+            let mut i = match cl.iter().position(|&(s, _)| s >= offset) {
+                Some(i) => i,
+                None => return text.len(),
+            };
+            while i < cl.len() && !is_word(text, cl[i]) {
+                i += 1;
+            }
+            if i == cl.len() {
+                return text.len();
+            }
+            while i + 1 < cl.len() && is_word(text, cl[i + 1]) {
+                i += 1;
+            }
+            cl[i].1
+        }
+
+        fn reference_start(text: &str, offset: usize) -> usize {
+            let cl = clusters(text);
+            let mut i = match cl.iter().rposition(|&(s, _)| s < offset) {
+                Some(i) => i,
+                None => return 0,
+            };
+            while i > 0 && !is_word(text, cl[i]) {
+                i -= 1;
+            }
+            if !is_word(text, cl[i]) {
+                return 0;
+            }
+            while i > 0 && is_word(text, cl[i - 1]) {
+                i -= 1;
+            }
+            cl[i].0
+        }
+
+        const CORPUS: &str = "foo bar,baz_QUX\n  tabs\tand\u{2014}em\n\u{1F600}emoji e\u{301}x  ";
+        let mut offsets = vec![0];
+        for (_, end) in crate::grapheme::grapheme_ranges(CORPUS) {
+            offsets.push(end);
+        }
+        for &offset in &offsets {
+            assert_eq!(
+                word_end_at(CORPUS, offset),
+                reference_end(CORPUS, offset),
+                "word_end_at({offset})"
+            );
+            assert_eq!(
+                word_start_at(CORPUS, offset),
+                reference_start(CORPUS, offset),
+                "word_start_at({offset})"
+            );
+        }
     }
 
     #[test]

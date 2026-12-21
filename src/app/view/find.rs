@@ -309,6 +309,24 @@ impl Scratchpad {
             return true;
         }
 
+        // Mac keyboards have no Home/End key: Cmd+Left/Right jump to the
+        // active field's edges, matching the editor's binding.
+        if cx.platform_info().os == OperatingSystem::Mac && modifiers.platform {
+            match keystroke.key.as_str() {
+                "left" => {
+                    self.move_find_caret_home(modifiers.shift, cx);
+                    window.notify_text_input_changed(&self.focus_handle);
+                    return true;
+                }
+                "right" => {
+                    self.move_find_caret_end(modifiers.shift, cx);
+                    window.notify_text_input_changed(&self.focus_handle);
+                    return true;
+                }
+                _ => {}
+            }
+        }
+
         match keystroke.key.as_str() {
             "escape" => self.close_find(window, cx),
             "enter" => {
