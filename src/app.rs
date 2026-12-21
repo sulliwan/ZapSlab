@@ -1521,6 +1521,24 @@ impl Scratchpad {
         }
     }
 
+    fn delete_word_backwards(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.document.delete_word_backwards() {
+            self.after_edit(window, cx);
+        }
+    }
+
+    fn delete_word_forwards(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.document.delete_word_forwards() {
+            self.after_edit(window, cx);
+        }
+    }
+
+    fn delete_to_line_start(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.document.delete_to_line_start() {
+            self.after_edit(window, cx);
+        }
+    }
+
     fn set_cursor(&mut self, offset: usize, extend: bool, cx: &mut Context<Self>) {
         self.document.set_cursor(offset, extend);
         self.caret_visible = true;
@@ -1567,6 +1585,18 @@ impl Scratchpad {
 
     fn move_end(&mut self, extend: bool, cx: &mut Context<Self>) {
         self.document.move_end(extend);
+        self.caret_visible = true;
+        cx.notify();
+    }
+
+    fn move_word_left(&mut self, extend: bool, cx: &mut Context<Self>) {
+        self.document.move_word_left(extend);
+        self.caret_visible = true;
+        cx.notify();
+    }
+
+    fn move_word_right(&mut self, extend: bool, cx: &mut Context<Self>) {
+        self.document.move_word_right(extend);
         self.caret_visible = true;
         cx.notify();
     }
@@ -1818,12 +1848,46 @@ impl Scratchpad {
                     };
                     self.move_to_document_edge(offset, modifiers.shift, window, cx);
                 }
+                // Mac keyboards have no Home/End key, so the macOS convention
+                // (TextEdit/VS Code) maps Cmd+Left/Right to line start/end.
+                "left" if mac && modifiers.platform => self.move_home(modifiers.shift, cx),
+                "right" if mac && modifiers.platform => self.move_end(modifiers.shift, cx),
+                // Ctrl/Cmd+Backspace: on macOS Cmd+Delete clears to the start
+                // of the line (TextEdit convention); elsewhere Ctrl+Backspace
+                // deletes the previous word. On macOS Ctrl+Backspace also
+                // deletes a word, which is harmless there.
+                "backspace" if mac && modifiers.platform => {
+                    self.delete_to_line_start(window, cx);
+                }
+                "backspace" => self.delete_word_backwards(window, cx),
+                // Ctrl+Delete deletes the next word (Windows/Linux). macOS has
+                // no conventional Cmd+Delete binding, so it stays unbound.
+                "delete" if !mac => self.delete_word_forwards(window, cx),
+                // Ctrl+Left/Right move by word (Windows/Linux convention; also
+                // harmless on macOS, where Option+Left/Right is handled in the
+                // alt branch below).
+                "left" => self.move_word_left(modifiers.shift, cx),
+                "right" => self.move_word_right(modifiers.shift, cx),
                 _ => return false,
             }
             return true;
         }
 
         if modifiers.alt {
+            // macOS: Option+Left/Right move by word and Option+Backspace/Delete
+            // delete a word, matching the Cocoa deleteWordBackward:/
+            // deleteWordForward: conventions. On other platforms Alt chords
+            // belong to the platform (menus, AltGr), so they stay unhandled.
+            if cx.platform_info().os == OperatingSystem::Mac {
+                match keystroke.key.as_str() {
+                    "left" => self.move_word_left(modifiers.shift, cx),
+                    "right" => self.move_word_right(modifiers.shift, cx),
+                    "backspace" => self.delete_word_backwards(window, cx),
+                    "delete" => self.delete_word_forwards(window, cx),
+                    _ => return false,
+                }
+                return true;
+            }
             return false;
         }
 
