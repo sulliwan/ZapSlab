@@ -207,9 +207,9 @@ pub(crate) fn match_score_parts(
 ///
 /// A command's own name outranks a substring that only appears in another
 /// entry's description, so "bas" lists "Base64 …" ahead of "Deburr" (whose
-/// description says "basic"). Recently used transforms are promoted: with an
-/// empty query they lead in recency order, and with a query they only break
-/// relevance ties.
+/// description says "basic"). Recently used transforms lead: with an empty
+/// query they lead in recency order, and with a query they lead the matches
+/// in recency order, ahead of the relevance-ordered remainder.
 pub fn search(query: &str, recent: &[String]) -> Vec<usize> {
     let query = query.trim().to_lowercase();
 
@@ -241,8 +241,9 @@ pub fn search(query: &str, recent: &[String]) -> Vec<usize> {
 }
 
 /// Scores `entries` against a lowercased `query` and returns the positions of
-/// the matches ordered best-first: higher score, then lower recency rank, then
-/// the caller's `order` tiebreak.
+/// the matches ordered best-first: lower recency rank first (recently used
+/// entries lead in most-recently-used order; entries absent from `recent` carry
+/// the largest rank), then higher score, then the caller's `order` tiebreak.
 ///
 /// `describe` returns `(name, tags, description, order)` for an entry. Both the
 /// transform-only [`search`] and the view's combined transform+command palette
@@ -254,14 +255,14 @@ pub(crate) fn rank_matches<T>(
     describe: impl Fn(usize, &T) -> (&'static str, &'static str, &'static str, usize),
 ) -> Vec<usize> {
     let recency = recency_ranks(recent);
-    let mut scored: Vec<(u32, usize, usize, usize)> = entries
+    let mut scored: Vec<(usize, u32, usize, usize)> = entries
         .iter()
         .enumerate()
         .filter_map(|(position, entry)| {
             let (name, tags, description, order) = describe(position, entry);
             let score = match_score_parts(name, tags, description, query)?;
             let recent_rank = recency.get(name).copied().unwrap_or(usize::MAX);
-            Some((score, recent_rank, order, position))
+            Some((recent_rank, score, order, position))
         })
         .collect();
     scored.sort_by(|a, b| compare_ranked(&(a.0, a.1, a.2), &(b.0, b.1, b.2)));
@@ -281,10 +282,10 @@ fn recency_ranks(recent: &[String]) -> HashMap<&str, usize> {
     recency
 }
 
-/// Ordering for palette candidates: higher score first, then lower recency
-/// rank, then declaration order.
-fn compare_ranked(a: &(u32, usize, usize), b: &(u32, usize, usize)) -> std::cmp::Ordering {
-    b.0.cmp(&a.0).then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2))
+/// Ordering for palette candidates: lower recency rank first (recently used
+/// leads), then higher score, then declaration order.
+fn compare_ranked(a: &(usize, u32, usize), b: &(usize, u32, usize)) -> std::cmp::Ordering {
+    a.0.cmp(&b.0).then(b.1.cmp(&a.1)).then(a.2.cmp(&b.2))
 }
 
 #[cfg(test)]
@@ -333,10 +334,24 @@ mod tests {
     }
 
     #[test]
-    fn recency_breaks_relevance_ties() {
+    fn recency_leads_matches_ahead_of_relevance() {
+        // The recent entry leads even though the "JSON to …" prefix matches
+        // score higher; relevance ordering resumes after the recent entries.
         let recent = vec!["Minify JSON".to_string()];
         let order = search("json", &recent);
-        assert!(position_of(&order, "Minify JSON") < position_of(&order, "Format JSON"));
+        assert_eq!(TRANSFORMS[order[0]].name, "Minify JSON");
+        assert!(position_of(&order, "JSON to CSV") < position_of(&order, "Format JSON"));
+    }
+
+    #[test]
+    fn recent_matches_keep_mru_order() {
+        // Recent entries lead in most-recently-used order even when a later
+        // one matches by name and an earlier one only by description.
+        let recent = vec!["JWT Decode".to_string(), "Minify JSON".to_string()];
+        let order = search("json", &recent);
+        assert_eq!(TRANSFORMS[order[0]].name, "JWT Decode");
+        assert_eq!(TRANSFORMS[order[1]].name, "Minify JSON");
+        assert!(position_of(&order, "JSON to CSV") < position_of(&order, "Format JSON"));
     }
 
     #[test]

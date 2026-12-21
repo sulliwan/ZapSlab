@@ -719,7 +719,9 @@ pub struct Scratchpad {
     /// the query changes; driven by the wheel/trackpad and arrow navigation.
     palette_scroll: ScrollHandle,
     /// Recently applied transform names, newest first. Persisted in
-    /// localStorage and used to float them to the top of the empty palette.
+    /// localStorage and used to float them to the top of the palette: they
+    /// lead an empty query in recency order, and lead matching results when a
+    /// query is typed.
     recent_transforms: Vec<String>,
     /// Recent find queries, newest first, capped at `MAX_RECENT_FINDS`.
     recent_finds: Vec<String>,
