@@ -30,21 +30,21 @@ const QUERY_COMPONENT: &AsciiSet = &CONTROLS
 pub const TRANSFORMS: &[Transform] = &[
     Transform {
         name: "Format JSON",
-        description: "Pretty-print JSON with two-space indentation; invalid JSON is an error.",
+        description: "Pretty-print JSON with two-space indentation; JSON Lines buffers are formatted line by line; invalid JSON is an error.",
         tags: "json,prettify,clean,indent",
         scope: Scope::SelectionOrFullText,
         apply: format_json,
     },
     Transform {
         name: "Minify JSON",
-        description: "Remove insignificant whitespace from JSON; invalid JSON is an error.",
+        description: "Remove insignificant whitespace from JSON; JSON Lines buffers are minified line by line; invalid JSON is an error.",
         tags: "json,minify,clean,indent",
         scope: Scope::SelectionOrFullText,
         apply: minify_json,
     },
     Transform {
         name: "Sort JSON",
-        description: "Recursively sort object keys and array elements (by their JSON text), then pretty-print; invalid JSON is an error.",
+        description: "Recursively sort object keys and array elements (by their JSON text), then pretty-print; JSON Lines input is treated as one JSON array; invalid JSON is an error.",
         tags: "json,sort",
         scope: Scope::SelectionOrFullText,
         apply: sort_json,
@@ -105,22 +105,89 @@ fn format_json(text: &str) -> TransformResult {
         // `serde_json`'s pretty printer uses two-space indentation, matching
         // `JSON.stringify(value, null, 2)`.
         Ok(value) => pretty(&value, "Invalid JSON"),
-        Err(_) => TransformResult::error("Invalid JSON"),
+        // A whole-buffer parse failing is the signal to try JSON Lines:
+        // top-level documents separated by newlines, each its own JSON value.
+        Err(_) => match format_jsonl(text) {
+            Some(text) => TransformResult::replace(text),
+            None => TransformResult::error("Invalid JSON"),
+        },
     }
 }
 
 fn minify_json(text: &str) -> TransformResult {
     match serde_json::from_str::<Value>(text) {
         Ok(value) => compact(&value, "Invalid JSON"),
-        Err(_) => TransformResult::error("Invalid JSON"),
+        Err(_) => match minify_jsonl(text) {
+            Some(text) => TransformResult::replace(text),
+            None => TransformResult::error("Invalid JSON"),
+        },
     }
 }
 
 fn sort_json(text: &str) -> TransformResult {
     match serde_json::from_str::<Value>(text) {
         Ok(value) => pretty(&sort_value(&value), "Invalid JSON"),
-        Err(_) => TransformResult::error("Invalid JSON"),
+        Err(_) => match sort_jsonl(text) {
+            Some(text) => TransformResult::replace(text),
+            None => TransformResult::error("Invalid JSON"),
+        },
     }
+}
+
+/// Parse JSON Lines text into one value per non-blank line. Blank lines carry
+/// no document and are skipped (a trailing newline is normal). Returns `None`
+/// when any line fails to parse or the text holds no documents, so callers
+/// report a single "Invalid JSON" error instead of a partially transformed
+/// buffer.
+fn parse_jsonl(text: &str) -> Option<Vec<Value>> {
+    let mut documents = Vec::new();
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        documents.push(serde_json::from_str(trimmed).ok()?);
+    }
+    if documents.is_empty() {
+        return None;
+    }
+    Some(documents)
+}
+
+/// Pretty-print JSON Lines text, one document per line.
+fn format_jsonl(text: &str) -> Option<String> {
+    Some(render_jsonl(&parse_jsonl(text)?, true))
+}
+
+/// Minify JSON Lines text, one compact document per line; the result is still
+/// valid JSON Lines.
+fn minify_jsonl(text: &str) -> Option<String> {
+    Some(render_jsonl(&parse_jsonl(text)?, false))
+}
+
+/// Sort JSON Lines input as a single JSON array of its documents. One-way: the
+/// output is pretty-printed JSON rather than JSON Lines, and the documents
+/// become array elements, so they are reordered like any other elements.
+fn sort_jsonl(text: &str) -> Option<String> {
+    let array = Value::Array(parse_jsonl(text)?);
+    serde_json::to_string_pretty(&sort_value(&array)).ok()
+}
+
+/// Render JSON Lines documents one per line, optionally pretty-printed.
+/// Serializing a `Value` cannot fail, matching [`compact_string`].
+fn render_jsonl(documents: &[Value], pretty: bool) -> String {
+    let mut out = String::new();
+    for (index, value) in documents.iter().enumerate() {
+        if index > 0 {
+            out.push('\n');
+        }
+        if pretty {
+            out.push_str(&serde_json::to_string_pretty(value).unwrap_or_default());
+        } else {
+            out.push_str(&compact_string(value));
+        }
+    }
+    out
 }
 
 /// Recursively sorts object keys and array elements, like the script's `sort`.
@@ -499,6 +566,59 @@ mod tests {
         assert_eq!(replaced(minify_json("{\n  \"a\": 1\n}")), r#"{"a":1}"#);
         assert_eq!(error_message(format_json("{")), "Invalid JSON");
         assert_eq!(error_message(minify_json("{")), "Invalid JSON");
+    }
+
+    #[test]
+    fn formats_jsonl() {
+        // One document per line, including a trailing newline; each document
+        // is pretty-printed independently.
+        assert_eq!(
+            replaced(format_json("{\"b\":2}\n{\"a\":[1,true]}\n")),
+            "{\n  \"b\": 2\n}\n{\n  \"a\": [\n    1,\n    true\n  ]\n}"
+        );
+        // Blank lines carry no document and are skipped.
+        assert_eq!(
+            replaced(format_json("{\"a\":1}\n\n{\"b\":2}")),
+            "{\n  \"a\": 1\n}\n{\n  \"b\": 2\n}"
+        );
+    }
+
+    #[test]
+    fn rejects_invalid_jsonl() {
+        // A malformed line makes the whole buffer invalid JSON.
+        assert_eq!(error_message(format_json("{\"a\":1}\n{")), "Invalid JSON");
+        // An empty (or only-blank) buffer has no documents at all.
+        assert_eq!(error_message(format_json("")), "Invalid JSON");
+        assert_eq!(error_message(format_json("\n  \n")), "Invalid JSON");
+    }
+
+    #[test]
+    fn minifies_jsonl() {
+        // Each document is compacted onto its own line, so the result is
+        // still valid JSON Lines.
+        assert_eq!(
+            replaced(minify_json("{\"b\": 2}\n{\"a\" : 1}\n")),
+            "{\"b\":2}\n{\"a\":1}"
+        );
+        assert_eq!(error_message(minify_json("{\"a\":1}\n{")), "Invalid JSON");
+        assert_eq!(error_message(minify_json("")), "Invalid JSON");
+    }
+
+    #[test]
+    fn sorts_jsonl_as_one_array() {
+        // JSON Lines input becomes a single pretty-printed JSON array: the
+        // documents are sorted like any other array elements (one-way).
+        assert_eq!(
+            replaced(sort_json("{\"b\":2}\n{\"a\":1}")),
+            "[\n  {\n    \"a\": 1\n  },\n  {\n    \"b\": 2\n  }\n]"
+        );
+        // Key order inside each document is normalized too.
+        assert_eq!(
+            replaced(sort_json("{\"b\":2,\"c\":3}\n{\"a\":1}")),
+            "[\n  {\n    \"a\": 1\n  },\n  {\n    \"b\": 2,\n    \"c\": 3\n  }\n]"
+        );
+        assert_eq!(error_message(sort_json("{\"a\":1}\n{")), "Invalid JSON");
+        assert_eq!(error_message(sort_json("")), "Invalid JSON");
     }
 
     #[test]

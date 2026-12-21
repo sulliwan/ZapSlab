@@ -23,7 +23,16 @@ impl Scratchpad {
                 bounds,
                 cx,
             ));
-            if event.click_count >= 2 {
+            if event.click_count >= 3 {
+                // Triple-click selects the whole line. The trailing newline is
+                // excluded (browser triple-click behavior), so typing after the
+                // selection does not merge lines; drag-extend still works since
+                // `dragging` is set for every click.
+                let line = self.document.line_of_offset(offset);
+                let (start, end) = self.document.line_range(line);
+                self.document.set_cursor(start, false);
+                self.document.set_cursor(end, true);
+            } else if event.click_count == 2 {
                 // Double-click selects the word (or whitespace/punctuation run)
                 // under the pointer, expanded over whole grapheme clusters.
                 let (start, end) = self.document.word_range_at(offset);

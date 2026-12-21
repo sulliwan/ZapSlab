@@ -1,6 +1,6 @@
 # Fonts
 
-The UI families are vendored from the pinned zed revision (`assets/fonts/`),
+The UI families are vendored from the Zed editor repo's `assets/fonts/`,
 which is the same set Zed ships. The Noto faces are fallback-only: they cover
 scripts Lilex and IBM Plex Sans do not, and are never selected as the primary
 family.

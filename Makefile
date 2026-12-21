@@ -5,13 +5,12 @@
 
 RUNTIME ?= $(shell command -v nerdctl >/dev/null 2>&1 && echo nerdctl || (command -v docker >/dev/null 2>&1 && echo docker || echo podman))
 IMAGE ?= zapslab-builder
-# Default to the Rust devcontainer image already present on this machine
-# (rustc 1.99.1). For fully reproducible builds elsewhere, use:
-#   make image RUST_IMAGE=rust:1.98.1-bookworm
-RUST_IMAGE ?= mcr.microsoft.com/devcontainers/rust:1-bookworm
+# The pinned gpui revision tracks Rust 1.100 (its rust-toolchain.toml), so the
+# builder image uses that toolchain. Override with e.g. RUST_IMAGE=rust:1.100-slim.
+RUST_IMAGE ?= rust:1.100-bookworm
+# Must match the wasm-bindgen crate version the pinned gpui rev resolves to;
+# the wasm-bindgen-cli installed in the builder image has to be identical.
 WASM_BINDGEN_VERSION ?= 0.2.127
-# Pinned wgpu revision (zed's workspace pin) that vendor-wgpu patches.
-WGPU_REV ?= cddb2f5d80dc0009b2ef6767635140cacf90a007
 
 # Cloudflare Pages deployment. Wrangler is a Node CLI, so it runs from its own
 # image (see docker/Dockerfile.deploy) rather than the Rust builder.
@@ -26,7 +25,6 @@ PAGES_BRANCH ?= main
 CACHE := $(CURDIR)/.cache
 CARGO_HOME_DIR := $(CACHE)/cargo
 HOME_DIR := $(CACHE)/home
-WGPU_PATCHED := $(CACHE)/wgpu-patched
 
 # Kept outside .cache/ so `make clean` does not log the user out of Cloudflare.
 WRANGLER_HOME_DIR := $(CURDIR)/.wrangler
@@ -63,7 +61,7 @@ DEPLOY_RUN = $(RUNTIME) $(DEPLOY_FLAGS) $(DEPLOY_IMAGE)
 DEPLOY_TTY = $(RUNTIME) $(DEPLOY_FLAGS) -it $(DEPLOY_IMAGE)
 
 .DEFAULT_GOAL := help
-.PHONY: help image check test wasm web icons serve deploy deploy-image deploy-login shell vendor-wgpu clean bump_version
+.PHONY: help image check test wasm web icons serve deploy deploy-image deploy-login shell clean bump_version
 
 help:
 	@echo "ZapSlab targets:"
@@ -79,7 +77,6 @@ help:
 	@echo "  deploy-login  log in to Cloudflare (OAuth device flow) without deploying"
 	@echo "  deploy-image  build the wrangler deployment image ($(DEPLOY_IMAGE))"
 	@echo "  shell  interactive shell inside the builder image"
-	@echo "  vendor-wgpu  materialize the patched wgpu source (Firefox/WebGL2 fix)"
 	@echo "  clean  remove target/, dist/ and .cache/"
 	@echo ""
 	@echo "current runtime: $(RUNTIME) (override with RUNTIME=docker|nerdctl|podman)"
@@ -96,16 +93,16 @@ image:
 		--build-arg WASM_BINDGEN_VERSION=$(WASM_BINDGEN_VERSION) \
 		-t $(IMAGE) docker
 
-check: $(CARGO_HOME_DIR) $(HOME_DIR) vendor-wgpu
+check: $(CARGO_HOME_DIR) $(HOME_DIR)
 	$(RUN) cargo check --target wasm32-unknown-unknown
 
 test: $(CARGO_HOME_DIR) $(HOME_DIR)
 	$(RUN) cargo test --manifest-path crates/document/Cargo.toml
 
-wasm: $(CARGO_HOME_DIR) $(HOME_DIR) vendor-wgpu
+wasm: $(CARGO_HOME_DIR) $(HOME_DIR)
 	$(RUN) cargo build --profile web --target wasm32-unknown-unknown
 
-web: $(CARGO_HOME_DIR) $(HOME_DIR) vendor-wgpu
+web: $(CARGO_HOME_DIR) $(HOME_DIR)
 	$(RUN) sh scripts/build_web.sh
 
 # `make bump_version major` (also minor/revision) bumps the package version in
@@ -152,18 +149,6 @@ shell: $(CARGO_HOME_DIR) $(HOME_DIR)
 		-e HOME=/app/.cache/home \
 		-e CARGO_NET_GIT_FETCH_WITH_CLI=true \
 		$(IMAGE) bash
-
-vendor-wgpu:
-	@if [ ! -d $(WGPU_PATCHED)/wgpu-core ]; then \
-		echo "vendoring wgpu $(WGPU_REV)..."; \
-		git init -q $(WGPU_PATCHED); \
-		git -C $(WGPU_PATCHED) remote add origin https://github.com/gfx-rs/wgpu; \
-		git -C $(WGPU_PATCHED) fetch -q --depth 1 origin $(WGPU_REV); \
-		git -C $(WGPU_PATCHED) checkout -q FETCH_HEAD; \
-		sed -i 's/pub(crate) const ZERO_BUFFER_SIZE: BufferAddress = 512 << 10;/pub(crate) const ZERO_BUFFER_SIZE: BufferAddress = 4 << 20;/' $(WGPU_PATCHED)/wgpu-core/src/device/mod.rs; \
-		grep -q 'ZERO_BUFFER_SIZE: BufferAddress = 4 << 20;' $(WGPU_PATCHED)/wgpu-core/src/device/mod.rs || { echo "error: ZERO_BUFFER_SIZE patch did not apply (wgpu source changed?)" >&2; rm -rf $(WGPU_PATCHED); exit 1; }; \
-	fi
-	@echo "wgpu patched source ready: $(WGPU_PATCHED)"
 
 clean:
 	rm -rf target dist .cache

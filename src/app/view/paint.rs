@@ -104,15 +104,21 @@ impl Scratchpad {
             Some(index) => {
                 // Only the rows in the viewport are materialized; the rest of the
                 // scroll extent is carried by spacers, exactly like the editor.
+                // The offset is clamped to the scrollable range (see
+                // `visible_window` for why the handle cannot be trusted).
                 let total_rows = index.row_count();
-                let scroll_top = (-f32::from(self.hex_scroll.offset().y)).max(0.0);
-                let first =
-                    ((scroll_top / line_height).floor() as usize).min(total_rows.saturating_sub(1));
-                let visible = (hex_viewport_height / line_height).ceil() as usize
-                    + 2 * OVERSCAN_ROWS as usize;
-                let last = first
-                    .saturating_add(visible)
-                    .min(total_rows.saturating_sub(1));
+                let visible = (hex_viewport_height / line_height).ceil() as u32
+                    + 2 * OVERSCAN_ROWS;
+                let (first, last) = viewport::visible_row_window(
+                    -f32::from(self.hex_scroll.offset().y),
+                    line_height,
+                    total_rows as u32,
+                    hex_viewport_height,
+                    visible,
+                    PAD,
+                );
+                let first = first as usize;
+                let last = last as usize;
 
                 let total_height = total_rows as f32 * line_height + 2.0 * PAD;
                 let top_spacer = first as f32 * line_height;

@@ -921,10 +921,15 @@ impl Scratchpad {
             let layout = self.wrap_layout(cx);
             let row = self.row_of_offset(&layout, offset, cx);
             let total = layout.total_rows(&self.document);
-            let scroll_top = (-f32::from(self.scroll_handle.offset().y)).max(0.0);
-            let first = ((scroll_top / line_height).floor() as u32).min(total.saturating_sub(1));
-            let count = (viewport_height / line_height).ceil() as u32;
-            let last = first.saturating_add(count).min(total.saturating_sub(1));
+            // No overscan rows here: this compares against the on-screen range.
+            let (first, last) = viewport::visible_row_window(
+                -f32::from(self.scroll_handle.offset().y),
+                line_height,
+                total,
+                viewport_height,
+                0,
+                PAD,
+            );
             (row, first, last)
         };
         if row < first || row > last {

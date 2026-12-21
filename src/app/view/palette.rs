@@ -32,7 +32,8 @@ impl Scratchpad {
         let query = query.trim().to_lowercase();
         // Enumerate transforms then commands so equal-score ties keep the
         // palette's transform-first order. `rank_matches` owns the shared
-        // scoring and recency rules.
+        // scoring and recency rules: recently used entries lead the matches in
+        // MRU order, then relevance ranks the rest.
         let mut entries: Vec<PaletteEntry> = (0..transforms::TRANSFORMS.len())
             .map(PaletteEntry::Transform)
             .collect();
